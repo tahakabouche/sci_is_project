@@ -9,7 +9,7 @@ import tensorflow as tf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 # ---------- config (tune) ----------
-PORT, BAUD = "COM3", 115200
+PORT, BAUD = "COM7", 115200
 M = Path("models")
 W, PRE = 51, 8
 GATE_ON, GATE_OFF, SETTLE = 80.0, 25.0, 0.4      # dps, dps, seconds
