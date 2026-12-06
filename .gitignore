@@ -1,0 +1,81 @@
+
+# ==========================================
+# Environment variables and secrets
+# ==========================================
+.env
+.env.*
+!.env.example
+!.env.local.example
+
+# ==========================================
+# Next.js / Node.js
+# ==========================================
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/dist/
+frontend/coverage/
+frontend/.turbo/
+
+# Next.js deployment
+frontend/.vercel/
+
+# Node.js logs
+frontend/npm-debug.log*
+frontend/yarn-debug.log*
+frontend/pnpm-debug.log*
+frontend/logs/
+
+# ==========================================
+# Python / FastAPI
+# ==========================================
+
+# Virtual environments
+backend/venv/
+backend/.venv/
+backend/env/
+
+# Python cache and compiled files
+backend/__pycache__/
+backend/**/*.py[cod]
+backend/*.py[cod]
+
+# Testing and coverage
+backend/.pytest_cache/
+backend/.coverage
+backend/htmlcov/
+backend/coverage.xml
+
+# Type checking and linting
+backend/.mypy_cache/
+backend/.ruff_cache/
+backend/.pyright/
+
+# Python packaging
+backend/build/
+backend/dist/
+backend/*.egg-info/
+
+# ==========================================
+# IDEs and editors
+# ==========================================
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# ==========================================
+# Logs and temporary files
+# ==========================================
+*.log
+*.tmp
+*.bak
+
+# ==========================================
+# Local databases
+# ==========================================
+backend/*.db
+backend/*.sqlite
+backend/*.sqlite3
