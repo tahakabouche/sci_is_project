@@ -18,6 +18,7 @@ import argparse
 import glob
 import os
 import random
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -103,6 +104,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--min-class-count", type=int, default=5,
+                    help="drop classes with fewer windows than this (catches typo labels)")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -112,8 +115,17 @@ def main():
 
     X, y_str, sessions = load_windows(args.data)
     print(f"\nLoaded {len(X)} windows, shape {X.shape}")
-    print("Sessions:", sorted(set(sessions)))
-    print("Class counts:", dict(zip(*np.unique(y_str, return_counts=True))))
+    counts = Counter(y_str.tolist())
+    rare = sorted(c for c, n in counts.items() if n < args.min_class_count)
+    for c in rare:
+        where = sorted(set(map(str, sessions[y_str == c])))
+        print(f"[warn] dropping class '{c}' ({counts[c]} windows, in {where}) - likely a typo label")
+    if rare:
+        keep = ~np.isin(y_str, rare)
+        X, y_str, sessions = X[keep], y_str[keep], sessions[keep]
+
+    print("Sessions:", sorted(set(map(str, sessions))))
+    print("Class counts:", {str(k): int(v) for k, v in zip(*np.unique(y_str, return_counts=True))})
 
     le = LabelEncoder()
     y = le.fit_transform(y_str)

@@ -10,7 +10,9 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.165.2",
     "numpy>=2.4.6",
+    "pandas>=3.1.2",
     "pyserial>=3.5",
+    "scikit-learn>=1.9.1",
     "tensorflow>=2.22.0",
     "uvicorn[standard]>=0.55.0",
 ]
