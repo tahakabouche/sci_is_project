@@ -7,10 +7,12 @@ import numpy as np
 import serial
 import tensorflow as tf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+import asyncio, csv, json, os, random, socket, threading, time
 
 # ---------- config (tune) ----------
-PORT, BAUD = "COM7", 115200
-M = Path("models")
+HOST = os.getenv("CUBE_HOST", "smartcube.local")   # or the IP printed on the ESP32 serial monitor
+TCP_PORT = 8888
+M = Path("models_new")
 W, PRE = 51, 8
 GATE_ON, GATE_OFF, SETTLE = 80.0, 25.0, 0.4      # dps, dps, seconds
 CONF = {"left": 0.80, "right": 0.80, "shake": 0.70}
@@ -78,51 +80,80 @@ async def handle_event(label: str, conf: float):  # runs on the event loop
         await broadcast(fb)
 
 # ---------- serial + inference thread ----------
-def reader():
-    ser = serial.Serial(PORT, BAUD, timeout=1)
-    time.sleep(2)
-    ser.write(b"start\n")        # send b"calibrate\n" first (flat, still) if you calibrated when collecting
-    raw = csv.writer(open(f"raw_{int(time.time())}.csv", "w", newline=""))
-    raw.writerow(["t", "ax", "ay", "az", "gx", "gy", "gz"])
-    pre, cap, state, ema, quiet, k = deque(maxlen=PRE), [], "idle", 0.0, None, 0
+link = {"up": False}
 
+def connect() -> socket.socket:
     while True:
         try:
-            t, *v = map(float, ser.readline().decode().strip().split(","))
-        except ValueError:
-            continue
-        if len(v) != 6:
-            continue
-        v = np.array(v, np.float32)
-        raw.writerow([t, *v])
-        ema = 0.5 * ema + 0.5 * float(np.linalg.norm(v[3:]))
-        now = time.time()
-        k += 1
-        if k % 5 == 0:
-            emit({"type": "gyro", "g": ema, "state": state})
+            s = socket.create_connection((HOST, TCP_PORT), timeout=5)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.settimeout(3)                      # no data for 3 s -> treat as link lost
+            return s
+        except OSError as e:
+            print(f"cube not reachable at {HOST}:{TCP_PORT} ({e}), retrying...")
+            time.sleep(2)
 
-        if state == "idle":
-            pre.append(v)
-            if ema > GATE_ON:
-                cap, state = list(pre), "capture"
-        elif state == "capture":
-            cap.append(v)
-            if len(cap) >= W:
-                probs = predict(np.array(cap[:W]))
-                i = int(probs.argmax()); name = NAMES[i]; conf = float(probs[i])
-                emit({"type": "probs", "p": dict(zip(NAMES, map(float, probs)))})
-                if name in LABEL and conf >= CONF[name]:
-                    asyncio.run_coroutine_threadsafe(handle_event(LABEL[name], conf), loop)
+def run_session(raw):
+    s = connect()
+    f = s.makefile("rb")
+    s.sendall(b"start\n")        # the firmware calibrates itself at boot
+    link["up"] = True
+    print("cube connected")
+    pre, cap, state, ema, quiet, k = deque(maxlen=PRE), [], "idle", 0.0, None, 0
+    try:
+        while True:
+            line = f.readline()
+            if not line:
+                raise ConnectionError("cube closed the connection")
+            try:
+                t, *v = map(float, line.decode().strip().split(","))
+            except ValueError:                   # header, '#' messages, partial lines
+                continue
+            if len(v) != 6:
+                continue
+            v = np.array(v, np.float32)
+            raw.writerow([t, *v])
+            ema = 0.5 * ema + 0.5 * float(np.linalg.norm(v[3:]))
+            now = time.time()
+            k += 1
+            if k % 5 == 0:
+                emit({"type": "gyro", "g": ema, "state": state})
+
+            if state == "idle":
+                pre.append(v)
+                if ema > GATE_ON:
+                    cap, state = list(pre), "capture"
+            elif state == "capture":
+                cap.append(v)
+                if len(cap) >= W:
+                    probs = predict(np.array(cap[:W]))
+                    i = int(probs.argmax()); name = NAMES[i]; conf = float(probs[i])
+                    emit({"type": "probs", "p": dict(zip(NAMES, map(float, probs)))})
+                    if name in LABEL and conf >= CONF[name]:
+                        asyncio.run_coroutine_threadsafe(handle_event(LABEL[name], conf), loop)
+                    else:
+                        emit({"type": "reject", "label": name, "conf": conf})
+                    state, quiet = "settle", None
+            elif state == "settle":
+                if ema < GATE_OFF:
+                    quiet = quiet or now
+                    if now - quiet > SETTLE:
+                        state = "idle"; pre.clear()
                 else:
-                    emit({"type": "reject", "label": name, "conf": conf})
-                state, quiet = "settle", None
-        elif state == "settle":
-            if ema < GATE_OFF:
-                quiet = quiet or now
-                if now - quiet > SETTLE:
-                    state = "idle"; pre.clear()
-            else:
-                quiet = None
+                    quiet = None
+    finally:
+        link["up"] = False
+        s.close()
+
+def reader():
+    raw = csv.writer(open(f"raw_{int(time.time())}.csv", "w", newline=""))
+    raw.writerow(["t", "ax", "ay", "az", "gx", "gy", "gz"])
+    while True:
+        try:
+            run_session(raw)
+        except OSError as e:                     # timeout, reset, EOF -> reconnect
+            print("cube link lost:", e)
+        time.sleep(1)
 
 # ---------- FastAPI app ----------
 @asynccontextmanager
@@ -136,7 +167,7 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 def health():
-    return {"ok": True, "classes": NAMES, "clients": len(clients)}
+    return {"ok": True, "classes": NAMES, "clients": len(clients), "cube": link["up"]}
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
