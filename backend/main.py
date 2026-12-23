@@ -7,10 +7,9 @@ import numpy as np
 import serial
 import tensorflow as tf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import asyncio, csv, json, os, random, socket, threading, time
+import asyncio, csv, json, random, socket, threading, time
 
 # ---------- config (tune) ----------
-HOST = os.getenv("CUBE_HOST", "smartcube.local")   # or the IP printed on the ESP32 serial monitor
 TCP_PORT = 8888
 M = Path("models_new")
 W, PRE = 51, 8
@@ -82,23 +81,12 @@ async def handle_event(label: str, conf: float):  # runs on the event loop
 # ---------- serial + inference thread ----------
 link = {"up": False}
 
-def connect() -> socket.socket:
-    while True:
-        try:
-            s = socket.create_connection((HOST, TCP_PORT), timeout=5)
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            s.settimeout(3)                      # no data for 3 s -> treat as link lost
-            return s
-        except OSError as e:
-            print(f"cube not reachable at {HOST}:{TCP_PORT} ({e}), retrying...")
-            time.sleep(2)
-
-def run_session(raw):
-    s = connect()
+def run_session(s: socket.socket, raw):
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.settimeout(3)                              # no data for 3 s -> treat as link lost
     f = s.makefile("rb")
-    s.sendall(b"start\n")        # the firmware calibrates itself at boot
+    s.sendall(b"start\n")                        # the firmware calibrates itself at boot
     link["up"] = True
-    print("cube connected")
     pre, cap, state, ema, quiet, k = deque(maxlen=PRE), [], "idle", 0.0, None, 0
     try:
         while True:
@@ -148,13 +136,18 @@ def run_session(raw):
 def reader():
     raw = csv.writer(open(f"raw_{int(time.time())}.csv", "w", newline=""))
     raw.writerow(["t", "ax", "ay", "az", "gx", "gy", "gz"])
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", TCP_PORT))
+    srv.listen(1)
+    print(f"waiting for the cube on port {TCP_PORT}...")
     while True:
+        conn, addr = srv.accept()
+        print("cube connected from", addr)
         try:
-            run_session(raw)
-        except OSError as e:                     # timeout, reset, EOF -> reconnect
+            run_session(conn, raw)
+        except OSError as e:                     # timeout, reset, EOF -> wait for the next connection
             print("cube link lost:", e)
-        time.sleep(1)
-
 # ---------- FastAPI app ----------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
