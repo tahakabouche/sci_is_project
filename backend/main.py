@@ -17,7 +17,7 @@ GATE_ON, GATE_OFF, SETTLE = 80.0, 25.0, 0.4      # dps, dps, seconds
 CONF = {"left": 0.80, "right": 0.80, "shake": 0.70}
 LABEL = {"left": "LEFT", "right": "RIGHT", "shake": "SHAKE"}   # up/down/still -> reject
 GAME_ACTIONS = ["LEFT", "RIGHT", "SHAKE"]
-
+CALIBRATE_ON_CONNECT = True 
 # ---------- model ----------
 model = tf.keras.models.load_model(M / "imu_gesture_cnn.keras")
 mean, std = np.load(M / "feature_mean.npy"), np.load(M / "feature_std.npy")
@@ -85,7 +85,17 @@ def run_session(s: socket.socket, raw):
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     s.settimeout(3)                              # no data for 3 s -> treat as link lost
     f = s.makefile("rb")
-    s.sendall(b"start\n")                        # the firmware calibrates itself at boot
+    if CALIBRATE_ON_CONNECT:
+        s.settimeout(10)                             # calibration takes about 4.5 s with no data
+        s.sendall(b"calibrate\n")
+        while True:
+            line = f.readline()
+            if not line:
+                raise ConnectionError("cube closed the connection")
+            if b"CALIBRATION_DONE" in line:
+                break
+        s.settimeout(3)
+    s.sendall(b"start\n")
     link["up"] = True
     pre, cap, state, ema, quiet, k = deque(maxlen=PRE), [], "idle", 0.0, None, 0
     try:
