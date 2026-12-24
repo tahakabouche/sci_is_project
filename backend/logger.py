@@ -6,8 +6,8 @@ One file per session:  <out-dir>/<session_id>.csv
 Each trial = exactly 51 rows of 6-axis IMU data.
 
 Usage:
-    python logger.py --port COM7
-    python logger.py --port COM7 --out-dir data/raw_mine
+    python logger.py --tcp-port 8222 (default=8888)
+    python logger.py --tcp-port 8222 --out-dir data/raw_mine
 
 At the gesture prompt type a label, optionally followed by a count:
     tilt_left        -> record 1 trial
@@ -15,6 +15,7 @@ At the gesture prompt type a label, optionally followed by a count:
 Shortcuts: l=tilt_left r=tilt_right u=tilt_up d=tilt_down s=shake n=still
 After each trial: Enter = keep, d = discard.
 """
+import socket
 import argparse
 import csv
 import os
@@ -22,7 +23,6 @@ import time
 from collections import Counter
 from datetime import datetime
 
-import serial
 
 BAUD_RATE = 115200
 TARGET_ROWS = 51
@@ -35,6 +35,52 @@ SHORTCUTS = {
     "s": "shake", "n": "still",
     "left": "tilt_left", "right": "tilt_right", "up": "tilt_up", "down": "tilt_down",
 }
+
+class CubeLink:
+    """Drop-in for serial.Serial: waits for the ESP32 to connect over TCP."""
+    def __init__(self, port=8888, timeout=1.0):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(1)
+        print(f"Waiting for the cube on port {port}...")
+        self.conn, addr = srv.accept()
+        srv.close()
+        self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.timeout = timeout
+        self.conn.settimeout(timeout)
+        self.buf = b""
+        print("Cube connected from", addr[0])
+
+    def readline(self):                      # b"" on timeout, like pyserial
+        while b"\n" not in self.buf:
+            try:
+                chunk = self.conn.recv(4096)
+            except (socket.timeout, BlockingIOError):
+                return b""                   # partial data stays in self.buf
+            if not chunk:
+                raise ConnectionError("cube disconnected")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line + b"\n"
+
+    def reset_input_buffer(self):
+        self.buf = b""
+        self.conn.settimeout(0)              # non-blocking drain
+        try:
+            while self.conn.recv(65536):
+                pass
+        except (BlockingIOError, socket.timeout):
+            pass
+        finally:
+            self.conn.settimeout(self.timeout)
+
+    def write(self, data: bytes):
+        self.conn.sendall(data)
+
+    def close(self):
+        self.conn.close()
+
 
 
 def calibrate(ser):
@@ -110,7 +156,7 @@ def parse_command(text):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default="COM7")
+    ap.add_argument("--tcp-port", type=int, default=8888)
     ap.add_argument("--out-dir", default="data/raw_mine")
     ap.add_argument("--countdown", type=int, default=2)
     args = ap.parse_args()
@@ -132,9 +178,8 @@ def main():
         with open(path, "w", newline="") as f:
             csv.writer(f).writerow(HEADER)
 
-    ser = serial.Serial(args.port, BAUD_RATE, timeout=1)
-    time.sleep(2)
-    print(f"Connected to ESP32 on {args.port}")
+
+    ser = CubeLink(args.tcp_port)
 
     try:
         if input("Calibrate IMU (hold flat and still)? (Y/n): ").strip().lower() != "n":
@@ -174,6 +219,8 @@ def main():
                 counts[label] += 1
                 trial_id += 1
                 print("  Saved.")
+    except ConnectionError as e:
+        print("\nCube link lost:", e)
     except KeyboardInterrupt:
         print("\nStopped by user.")
     finally:
