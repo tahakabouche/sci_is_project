@@ -59,9 +59,9 @@ flowchart LR
 | Folder | Contents | Notes |
 |---|---|---|
 | `backend/models/` | `imu_gesture_cnn.keras`, `feature_mean.npy`, `feature_std.npy`, `label_classes.npy`, `imu_gesture_mlp.pkl` | Original model from the reference repo, **used by the game**. The `.pkl` is an MLP baseline. |
-| `backend/models_new/` | same files, without the MLP | CNN retrained on our own data. In live tests it performed worse than the original, so it is not used by default. |
+| `backend/models_new/` | same files, without the MLP | CNN retrained on our own data. |
 
-The game loads the model folder set by `M = Path("models")` at the top of `main.py`. Change it to `Path("models_new")` to test the retrained model.
+The game loads the model folder set by `M = Path("models_new")` at the top of `main.py`, to always use the latest retrained model.
 
 ---
 
@@ -228,13 +228,6 @@ At the prompt type a label with an optional count, for example `tilt_left 10`. S
 Training: `backend/train_cnn.py` (see the script header for its options).
 
 Collection protocol from the lab (summary): 12 children (preferably aged 7 to 9), two visits at least 24 h apart, 10 isolated attempts per gesture per visit, 2 minutes of ordinary handling, and 12 sequences of 3 to 5 actions. Keep participants in separate train, validation and test partitions, and use anonymous IDs.
-
----
-
-## Legacy files
-
-- `server.py` (repo root): the lab starter's standalone TCP logger (port 5000, 9-field CSV format in m/s² and rad/s). It is **not compatible** with the current firmware, which uses port 8888 and the 7-field format in g and °/s. Use `backend/logger.py` instead.
-- `firmware/older_firmware/imu_remote.ino`: the original firmware that streams over USB serial. It does not work with the WiFi backend.
 
 ---
 
