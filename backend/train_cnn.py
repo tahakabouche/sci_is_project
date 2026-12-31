@@ -2,6 +2,9 @@
 """
 Retrain the IMU gesture 1D-CNN from scratch on old + new data.
 
+This is how the model that recognizes the child's gestures (used by
+backend/main.py) is created from the recorded trials.
+
 Expects CSVs in the logger.py format:
     session_id,gesture,trial_id,timestamp_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps
 (each trial = 51 rows)
@@ -28,8 +31,10 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from sklearn.utils.class_weight import compute_class_weight
 
+# The 6 sensor values that make up one sample: 3 accelerometer + 3 gyroscope axes.
 FEATURES = ["ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps"]
-WINDOW = 51
+WINDOW = 51                       # samples per gesture trial
+# Data collection labels -> shorter names used by the model.
 LABEL_MAP = {
     "tilt_left": "left",
     "tilt_right": "right",
@@ -38,19 +43,25 @@ LABEL_MAP = {
 }
 
 
-# ----------------------------------------------------------------- data
+# ---------------------------------------------------------------------------
+# Loading the training data
+# Each CSV row is one sensor sample. Every 51 rows of the same trial become
+# one example: a (51, 6) window with the gesture name as its label.
+# ---------------------------------------------------------------------------
+
 def fix_length(w: np.ndarray) -> np.ndarray:
     """Truncate or edge-pad a (n, 6) window to exactly WINDOW rows."""
     if len(w) >= WINDOW:
         return w[:WINDOW]
-    pad = np.repeat(w[-1:], WINDOW - len(w), axis=0)
+    pad = np.repeat(w[-1:], WINDOW - len(w), axis=0)   # repeat the last sample
     return np.concatenate([w, pad])
 
 
 def load_windows(data_dirs):
+    """Read all CSV files in the given folders and return windows, labels and session names."""
     X, y, sessions = [], [], []
     for d in data_dirs:
-        tag = os.path.basename(os.path.normpath(d))
+        tag = os.path.basename(os.path.normpath(d))   # folder name keeps sessions from different datasets apart
         files = sorted(glob.glob(os.path.join(d, "*.csv")))
         if not files:
             print(f"[warn] no CSVs in {d}")
@@ -59,11 +70,13 @@ def load_windows(data_dirs):
             if "gesture" not in df.columns or not all(c in df.columns for c in FEATURES):
                 print(f"[warn] skipping {f}: missing columns")
                 continue
+            # Old datasets may not have these columns; fill them from the file name / row order.
             if "session_id" not in df.columns:
                 df["session_id"] = os.path.splitext(os.path.basename(f))[0]
             if "trial_id" not in df.columns:
                 df["trial_id"] = df.groupby("gesture").cumcount() // WINDOW
             df["gesture"] = df["gesture"].astype(str).str.strip()
+            # Group rows that belong to the same trial.
             for (sid, g, _), grp in df.groupby(["session_id", "gesture", "trial_id"], sort=False):
                 X.append(fix_length(grp[FEATURES].to_numpy(dtype=np.float32)))
                 y.append(LABEL_MAP.get(g, g))
@@ -72,14 +85,18 @@ def load_windows(data_dirs):
 
 
 def augment(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """x: (51, 6) in raw units. Amplitude scale + noise + small time shift."""
-    x = x * rng.uniform(0.9, 1.1)
-    x = x + rng.normal(0, 0.02, x.shape).astype(np.float32)
-    return np.roll(x, rng.integers(-3, 4), axis=0)
+    """Make a slightly changed copy of a trial to get more training examples."""
+    x = x * rng.uniform(0.9, 1.1)                       # a bit stronger or weaker movement
+    x = x + rng.normal(0, 0.02, x.shape).astype(np.float32)   # small sensor noise
+    return np.roll(x, rng.integers(-3, 4), axis=0)      # shift by up to 3 samples in time
 
 
-# ---------------------------------------------------------------- model
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
 def build_model(n_classes: int) -> tf.keras.Model:
+    """Small 1D-CNN that looks for patterns over time in the 51-sample window."""
     return tf.keras.Sequential([
         tf.keras.layers.Input(shape=(WINDOW, len(FEATURES))),
         tf.keras.layers.Conv1D(32, 3, activation="relu"),
@@ -89,11 +106,14 @@ def build_model(n_classes: int) -> tf.keras.Model:
         tf.keras.layers.Flatten(),
         tf.keras.layers.Dense(64, activation="relu"),
         tf.keras.layers.Dropout(0.3),
-        tf.keras.layers.Dense(n_classes, activation="softmax"),
+        tf.keras.layers.Dense(n_classes, activation="softmax"),   # probability per gesture class
     ])
 
 
-# ----------------------------------------------------------------- main
+# ---------------------------------------------------------------------------
+# Training and saving
+# ---------------------------------------------------------------------------
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True, help="folders with CSVs")
@@ -108,11 +128,13 @@ def main():
                     help="drop classes with fewer windows than this (catches typo labels)")
     args = ap.parse_args()
 
+    # Fix the random seeds so runs can be repeated.
     random.seed(args.seed)
     np.random.seed(args.seed)
     tf.random.set_seed(args.seed)
     rng = np.random.default_rng(args.seed)
 
+    # ---- load data ----
     X, y_str, sessions = load_windows(args.data)
     print(f"\nLoaded {len(X)} windows, shape {X.shape}")
     counts = Counter(y_str.tolist())
@@ -127,11 +149,13 @@ def main():
     print("Sessions:", sorted(set(map(str, sessions))))
     print("Class counts:", {str(k): int(v) for k, v in zip(*np.unique(y_str, return_counts=True))})
 
+    # Turn gesture names into class numbers (0, 1, 2, ...).
     le = LabelEncoder()
     y = le.fit_transform(y_str)
     n_classes = len(le.classes_)
 
-    # ---- split: held-out sessions if given, else stratified random
+    # ---- split: test sessions if given, otherwise a random split ----
+    # Holding out whole sessions tests whether the model works on a new child/sitting.
     if args.test_sessions:
         test_mask = np.array([any(t in s for t in args.test_sessions) for s in sessions])
         if not test_mask.any():
@@ -144,10 +168,11 @@ def main():
             X, y, test_size=0.2, stratify=y, random_state=args.seed)
         print("[note] random split -> accuracy may be optimistic; use --test-sessions for an honest estimate")
 
+    # A small validation set is used to stop training at the right time.
     X_train, X_val, y_train, y_val = train_test_split(
         X_rest, y_rest, test_size=0.15, stratify=y_rest, random_state=args.seed)
 
-    # ---- augment train only (raw units, before normalization)
+    # ---- add augmented copies to the training set only ----
     if args.aug > 0:
         aug_X = [augment(x, rng) for x in X_train for _ in range(args.aug)]
         aug_y = np.repeat(y_train, args.aug)
@@ -155,13 +180,15 @@ def main():
         y_train = np.concatenate([y_train, aug_y])
         print(f"Train windows after augmentation: {len(X_train)}")
 
-    # ---- normalization stats from TRAIN only (per-axis, shape (6,))
+    # ---- scale the data using training statistics only ----
+    # These mean/std values are saved and reused by backend/main.py.
     mean = X_train.mean(axis=(0, 1))
     std = X_train.std(axis=(0, 1)) + 1e-8
     norm = lambda a: ((a - mean) / std).astype(np.float32)
     X_train, X_val, X_test = norm(X_train), norm(X_val), norm(X_test)
 
-    # ---- train
+    # ---- train ----
+    # Balanced weights so a gesture with fewer examples still counts as much.
     cw = compute_class_weight("balanced", classes=np.unique(y_train), y=y_train)
     model = build_model(n_classes)
     model.compile(optimizer="adam", loss="sparse_categorical_crossentropy", metrics=["accuracy"])
@@ -171,12 +198,13 @@ def main():
         epochs=args.epochs,
         batch_size=args.batch,
         class_weight=dict(enumerate(cw)),
+        # Stop when validation loss stops improving; keep the best model.
         callbacks=[tf.keras.callbacks.EarlyStopping(
             monitor="val_loss", patience=10, restore_best_weights=True)],
         verbose=2,
     )
 
-    # ---- evaluate
+    # ---- check how well it works on unseen data ----
     pred = model.predict(X_test, verbose=0).argmax(axis=1)
     print("\nTest accuracy:", (pred == y_test).mean())
     labels = np.arange(n_classes)
@@ -185,7 +213,7 @@ def main():
     print(le.classes_)
     print(confusion_matrix(y_test, pred, labels=labels))
 
-    # ---- export
+    # ---- save the model and the files the backend needs ----
     os.makedirs(args.out, exist_ok=True)
     model.save(os.path.join(args.out, "imu_gesture_cnn.keras"))
     np.save(os.path.join(args.out, "label_classes.npy"), le.classes_)

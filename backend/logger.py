@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-logger.py - IMU gesture data collection (compatible with train_cnn.py)
+logger.py - collect labeled gesture data from the cube.
 
+The saved trials are the examples train_cnn.py uses to train the gesture model.
 One file per session:  <out-dir>/<session_id>.csv
 Each trial = exactly 51 rows of 6-axis IMU data.
 
@@ -24,17 +25,26 @@ from collections import Counter
 from datetime import datetime
 
 
-BAUD_RATE = 115200
-TARGET_ROWS = 51
+BAUD_RATE = 115200                # only used by the old serial version, kept for reference
+TARGET_ROWS = 51                  # samples per trial (same window length the model uses)
+# Columns of a session file. train_cnn.py reads the gesture and the 6 sensor columns.
 HEADER = ["session_id", "gesture", "trial_id", "timestamp_ms",
           "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps"]
 
+# Gesture classes the model can learn.
 KNOWN = ["tilt_left", "tilt_right", "tilt_up", "tilt_down", "shake", "still"]
+# Short names accepted at the prompt.
 SHORTCUTS = {
     "l": "tilt_left", "r": "tilt_right", "u": "tilt_up", "d": "tilt_down",
     "s": "shake", "n": "still",
     "left": "tilt_left", "right": "tilt_right", "up": "tilt_up", "down": "tilt_down",
 }
+
+# ---------------------------------------------------------------------------
+# Connection to the cube
+# The cube connects to us over WiFi instead of USB. CubeLink gives the rest
+# of the script the same read/write functions the old serial version used.
+# ---------------------------------------------------------------------------
 
 class CubeLink:
     """Drop-in for serial.Serial: waits for the ESP32 to connect over TCP."""
@@ -45,19 +55,20 @@ class CubeLink:
         srv.listen(1)
         print(f"Waiting for the cube on port {port}...")
         self.conn, addr = srv.accept()
-        srv.close()
+        srv.close()                           # only one cube is needed
         self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.timeout = timeout
         self.conn.settimeout(timeout)
-        self.buf = b""
+        self.buf = b""                        # leftover bytes from recv() between reads
         print("Cube connected from", addr[0])
 
     def readline(self):                      # b"" on timeout, like pyserial
+        # Wait until a full line (ending in \n) has arrived.
         while b"\n" not in self.buf:
             try:
                 chunk = self.conn.recv(4096)
             except (socket.timeout, BlockingIOError):
-                return b""                   # partial data stays in self.buf
+                return b""                   # keep partial data for the next call
             if not chunk:
                 raise ConnectionError("cube disconnected")
             self.buf += chunk
@@ -65,8 +76,9 @@ class CubeLink:
         return line + b"\n"
 
     def reset_input_buffer(self):
+        """Throw away old samples so the next trial starts clean."""
         self.buf = b""
-        self.conn.settimeout(0)              # non-blocking drain
+        self.conn.settimeout(0)              # read without waiting
         try:
             while self.conn.recv(65536):
                 pass
@@ -82,8 +94,12 @@ class CubeLink:
         self.conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Talking to the cube
+# ---------------------------------------------------------------------------
 
 def calibrate(ser):
+    """Ask the cube to recalibrate and wait for its DONE/FAILED reply."""
     ser.reset_input_buffer()
     ser.write(b"calibrate\n")
     deadline = time.time() + 10
@@ -99,8 +115,13 @@ def calibrate(ser):
     ser.reset_input_buffer()
 
 
+# ---------------------------------------------------------------------------
+# Session files and recording
+# ---------------------------------------------------------------------------
+
 def read_existing(path):
     """Return (next_trial_id, has_phase_column, Counter of trials per gesture)."""
+    # Needed when continuing an old session: trial IDs must not repeat.
     next_id, has_phase, seen = 1, False, set()
     try:
         with open(path, newline="") as f:
@@ -110,6 +131,7 @@ def read_existing(path):
                 tid = (row.get("trial_id") or "").strip()
                 if tid.isdigit():
                     next_id = max(next_id, int(tid) + 1)
+                    # Each trial has 51 rows, so count every (gesture, trial_id) once.
                     seen.add((row.get("gesture"), int(tid)))
     except Exception as e:
         print("Warning: could not read existing file:", e)
@@ -117,20 +139,21 @@ def read_existing(path):
 
 
 def record_window(ser):
-    """Record exactly TARGET_ROWS valid samples, or return None on failure."""
+    """Record one trial: exactly TARGET_ROWS valid samples, or None if incomplete."""
     ser.reset_input_buffer()
-    ser.write(b"start\n")
+    ser.write(b"start\n")                    # cube starts sending samples
     rows = []
-    deadline = time.perf_counter() + 5  # 51 samples @ ~50 Hz is ~1 s
+    deadline = time.perf_counter() + 5  # 51 samples at ~50 Hz takes about 1 s
     while len(rows) < TARGET_ROWS and time.perf_counter() < deadline:
         line = ser.readline().decode("utf-8", errors="ignore").strip()
+        # Skip empty reads, status messages ('#') and the header line.
         if not line or line.startswith("#") or line.startswith("timestamp_ms"):
             continue
         parts = line.split(",")
         if len(parts) != 7:
             continue
         try:
-            [float(p) for p in parts]  # reject corrupted lines
+            [float(p) for p in parts]  # skip corrupted lines
         except ValueError:
             continue
         rows.append(parts)
@@ -141,18 +164,23 @@ def record_window(ser):
 
 
 def parse_command(text):
-    """'tilt_left 10' -> ('tilt_left', 10). Returns (None, 0) on bad input."""
+    """Read a prompt like 'tilt_left 10' -> ('tilt_left', 10). Bad input gives (None, 0)."""
     parts = text.strip().lower().replace("-", "_").split()
     if not parts:
         return None, 0
     label = SHORTCUTS.get(parts[0], parts[0])
     count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
     if label not in KNOWN:
+        # Unknown name: ask first, so typos do not end up in the training data.
         ok = input(f"'{label}' is not one of {KNOWN}. Create a new class? (y/n): ").strip().lower()
         if ok != "y":
             return None, 0
     return label, max(count, 1)
 
+
+# ---------------------------------------------------------------------------
+# Main data collection loop
+# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
@@ -161,6 +189,7 @@ def main():
     ap.add_argument("--countdown", type=int, default=2)
     args = ap.parse_args()
 
+    # Session name is used in the file name and in every row.
     default_sid = datetime.now().strftime("s_%Y%m%d_%H%M")
     session_id = input(f"session_id [{default_sid}] (use a NEW id for each sitting): ").strip() or default_sid
     session_id = session_id.replace(" ", "_")
@@ -168,6 +197,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     path = os.path.join(args.out_dir, f"{session_id}.csv")
 
+    # Either continue an existing session file or start a new one with a header.
     trial_id, has_phase, counts = 1, False, Counter()
     if os.path.isfile(path):
         trial_id, has_phase, counts = read_existing(path)
@@ -195,8 +225,10 @@ def main():
             if label is None:
                 continue
 
+            # Record the requested number of trials one after another.
             for i in range(count):
                 print(f"\n{label} {i + 1}/{count} | trial_id={trial_id}")
+                # Countdown so the child knows when to do the gesture.
                 for s in range(args.countdown, 0, -1):
                     print(f"  starting in {s}...")
                     time.sleep(1)
@@ -209,11 +241,12 @@ def main():
                     print("  Discarded.")
                     continue
 
+                # Save the kept trial: 51 rows with the same session/gesture/trial_id.
                 with open(path, "a", newline="") as f:
                     w = csv.writer(f)
                     for r in rows:
                         out = [session_id, label, trial_id]
-                        if has_phase:
+                        if has_phase:            # keep old files' column layout when appending
                             out.append("")
                         w.writerow(out + r)
                 counts[label] += 1

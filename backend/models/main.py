@@ -1,3 +1,10 @@
+"""
+Old serial version of the backend (kept for reference).
+
+This version reads the cube over USB serial (COM7) and uses the "models"
+folder. The backend used by the game is backend/main.py, which reads the
+cube over WiFi and uses "models_new".
+"""
 import asyncio, csv, json, random, threading, time
 from collections import deque
 from contextlib import asynccontextmanager

@@ -1,3 +1,13 @@
+"""
+Backend for the Smart Cube game.
+
+The cube sends motion data over WiFi. This program turns that data into
+gestures, checks them against the game's target sequence, and tells the
+web page what happened.
+
+Run it from the backend/ folder (model files are found relative to it):
+    uv run uvicorn main:app --port 8000
+"""
 import asyncio, csv, json, random, threading, time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -8,47 +18,89 @@ import tensorflow as tf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import asyncio, csv, json, random, socket, threading, time
 
-# ---------- config (tune) ----------
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+# Port the cube connects to. The ESP32 firmware uses the same value.
 TCP_PORT = 8888
+
+# Folder that holds the trained CNN and its helper files.
 M = Path("models_new")
+
+# The CNN expects 51 samples per gesture. PRE keeps 8 samples from just before
+# the movement started, because that is how the model was trained.
 W, PRE = 51, 8
+
+# Motion thresholds in deg/s (how fast the cube is turning).
+# A gesture starts when the smoothed spin passes GATE_ON. After it is read,
+# the cube must stay below GATE_OFF for SETTLE seconds before a new gesture
+# can be detected. This stops one movement from counting twice.
 GATE_ON, GATE_OFF, SETTLE = 80.0, 25.0, 0.4      # dps, dps, seconds
+
+# Minimum confidence the CNN needs before we accept each game gesture.
 CONF = {"left": 0.80, "right": 0.80, "shake": 0.70}
-LABEL = {"left": "LEFT", "right": "RIGHT", "shake": "SHAKE"}   # up/down/still -> reject
+
+# Map model class names to the actions the game uses.
+# Other classes (up, down, still) are not part of the game and are rejected.
+LABEL = {"left": "LEFT", "right": "RIGHT", "shake": "SHAKE"}
 GAME_ACTIONS = ["LEFT", "RIGHT", "SHAKE"]
-CALIBRATE_ON_CONNECT = True 
-# ---------- model ----------
+
+# Ask the cube to recalibrate every time it connects.
+CALIBRATE_ON_CONNECT = True
+
+# ---------------------------------------------------------------------------
+# CNN model
+# The model is trained by train_cnn.py. For one gesture window it returns a
+# probability for each class: left, right, up, down, shake, still.
+# ---------------------------------------------------------------------------
+
 model = tf.keras.models.load_model(M / "imu_gesture_cnn.keras")
+# Mean and standard deviation from training. New samples must be scaled the
+# same way before the model can understand them.
 mean, std = np.load(M / "feature_mean.npy"), np.load(M / "feature_std.npy")
+# Training labels look like "tilt_left"; the game uses "left".
 NAMES = [str(c).replace("tilt_", "").lower() for c in np.load(M / "label_classes.npy", allow_pickle=True)]
 print("classes:", NAMES, "| mean/std shape:", mean.shape)
 
 def predict(win: np.ndarray) -> np.ndarray:      # (51, 6) in g / dps -> (n_classes,)
+    """Ask the CNN which gesture a 51-sample window is."""
     x = ((win - mean) / (std + 1e-8))[None].astype(np.float32)
     return model(x, training=False).numpy()[0]
 
-# ---------- game ----------
+# ---------------------------------------------------------------------------
+# Game logic
+# A round is a target sequence, for example LEFT, SHAKE, RIGHT. The child
+# copies it with the cube. This class stores the sequence and how far the
+# child has got.
+# ---------------------------------------------------------------------------
+
 class Game:
     def __init__(self):
         self.target, self.progress = [], 0
 
     def new_round(self, n: int):
+        """Create a new random sequence of n actions."""
         self.target = [random.choice(GAME_ACTIONS) for _ in range(n)]
         self.progress = 0
         return {"type": "round", "target": self.target}
 
     def on_event(self, label: str):
+        """Check one recognized gesture against the next action in the sequence."""
         if not self.target or self.progress >= len(self.target):
             return None                                   # no active round
         if label == self.target[self.progress]:
+            # Correct action: move to the next step (or finish the round).
             self.progress += 1
             done = self.progress == len(self.target)
             return {"type": "feedback", "ok": True, "progress": self.progress, "done": done,
                     "msg": "Well done!" if done else f"Next: {self.target[self.progress]}"}
+        # Wrong action: no progress, remind the child what to do next.
         return {"type": "feedback", "ok": False, "progress": self.progress,
                 "msg": f"Try again: {self.target[self.progress]}"}
 
     def finished(self):
+        """Called when the child presses Finished: report the first missing action, or success."""
         if self.target and self.progress < len(self.target):
             return {"type": "feedback", "ok": False, "missing": True, "progress": self.progress,
                     "msg": f"One action is missing: {self.target[self.progress]}"}
@@ -56,34 +108,53 @@ class Game:
 
 game = Game()
 
-# ---------- websocket hub ----------
-clients: set[WebSocket] = set()
-loop: asyncio.AbstractEventLoop | None = None
+# ---------------------------------------------------------------------------
+# WebSocket connection to the web page
+# The page receives game events (new round, gesture results, feedback) and
+# sends commands ("new", "finished"). The cube runs in a separate thread, so
+# emit() hands its messages over to the main asyncio loop.
+# ---------------------------------------------------------------------------
+
+clients: set[WebSocket] = set()                    # open web pages
+loop: asyncio.AbstractEventLoop | None = None      # main asyncio loop, saved at startup
 
 async def broadcast(msg: dict):
+    """Send one JSON message to every connected web page."""
     data = json.dumps(msg)
     for ws in list(clients):
         try:
             await ws.send_text(data)
         except Exception:
-            clients.discard(ws)
+            clients.discard(ws)                  # page closed, stop tracking it
 
 def emit(msg: dict):                              # callable from the reader thread
+    """Send a message to the web pages from the cube thread."""
     asyncio.run_coroutine_threadsafe(broadcast(msg), loop)
 
 async def handle_event(label: str, conf: float):  # runs on the event loop
+    """Report an accepted gesture to the page, then apply it to the game."""
     await broadcast({"type": "event", "label": label, "conf": conf})
     fb = game.on_event(label)
     if fb:
         await broadcast(fb)
 
-# ---------- serial + inference thread ----------
+# ---------------------------------------------------------------------------
+# Cube connection and gesture detection
+# This runs in a background thread. It accepts the cube's TCP connection,
+# reads motion samples, decides when a gesture happened, and sends the result
+# to the web page. link["up"] tells /health whether the cube is connected.
+# ---------------------------------------------------------------------------
+
 link = {"up": False}
 
 def run_session(s: socket.socket, raw):
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    """Handle one cube connection: calibrate it, then read samples and detect gestures."""
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # send small packets right away
     s.settimeout(3)                              # no data for 3 s -> treat as link lost
     f = s.makefile("rb")
+
+    # Ask the cube to calibrate first, so its readings start from a known state.
+    # The cube replies with "# CALIBRATION_DONE" when it is ready.
     if CALIBRATE_ON_CONNECT:
         s.settimeout(10)                             # calibration takes about 4.5 s with no data
         s.sendall(b"calibrate\n")
@@ -94,11 +165,22 @@ def run_session(s: socket.socket, raw):
             if b"CALIBRATION_DONE" in line:
                 break
         s.settimeout(3)
+
+    # Tell the cube to start streaming samples.
     s.sendall(b"start\n")
     link["up"] = True
+
+    # Gesture detection state:
+    # pre   = last few idle samples, kept so a window starts just before the movement
+    # cap   = samples of the gesture being collected
+    # state = what the detector is doing: idle, capture or settle
+    # ema   = smoothed turning speed (deg/s), used to tell movement from stillness
+    # quiet = when the cube became quiet during settle
+    # k     = sample counter, used to update the page only every few samples
     pre, cap, state, ema, quiet, k = deque(maxlen=PRE), [], "idle", 0.0, None, 0
     try:
         while True:
+            # Read one CSV line from the cube.
             line = f.readline()
             if not line:
                 raise ConnectionError("cube closed the connection")
@@ -109,32 +191,41 @@ def run_session(s: socket.socket, raw):
             if len(v) != 6:
                 continue
             v = np.array(v, np.float32)
+
+            # Save the sample to the raw log and update the smoothed spin speed.
             raw.writerow([t, *v])
             ema = 0.5 * ema + 0.5 * float(np.linalg.norm(v[3:]))
             now = time.time()
             k += 1
-            if k % 5 == 0:
+            if k % 5 == 0:                           # send about 10 updates per second to the page
                 emit({"type": "gyro", "g": ema, "state": state})
 
+            # Gesture detection has three phases:
+            # idle    -> wait for movement, remember recent samples
+            # capture -> collect 51 samples, then ask the CNN what the gesture is
+            # settle  -> wait until the cube is still again, then go back to idle
             if state == "idle":
                 pre.append(v)
-                if ema > GATE_ON:
+                if ema > GATE_ON:                    # movement started
                     cap, state = list(pre), "capture"
             elif state == "capture":
                 cap.append(v)
                 if len(cap) >= W:
+                    # One full window is ready: classify it.
                     probs = predict(np.array(cap[:W]))
                     i = int(probs.argmax()); name = NAMES[i]; conf = float(probs[i])
                     emit({"type": "probs", "p": dict(zip(NAMES, map(float, probs)))})
                     if name in LABEL and conf >= CONF[name]:
+                        # Confident game gesture: send to the game.
                         asyncio.run_coroutine_threadsafe(handle_event(LABEL[name], conf), loop)
                     else:
+                        # Not a game action, or not confident enough.
                         emit({"type": "reject", "label": name, "conf": conf})
                     state, quiet = "settle", None
             elif state == "settle":
                 if ema < GATE_OFF:
                     quiet = quiet or now
-                    if now - quiet > SETTLE:
+                    if now - quiet > SETTLE:         # still for long enough
                         state = "idle"; pre.clear()
                 else:
                     quiet = None
@@ -143,6 +234,8 @@ def run_session(s: socket.socket, raw):
         s.close()
 
 def reader():
+    """Background thread: wait for the cube and handle its connection."""
+    # Keep a raw log of all samples so sessions can be checked later.
     raw = csv.writer(open(f"raw_{int(time.time())}.csv", "w", newline=""))
     raw.writerow(["t", "ax", "ay", "az", "gx", "gy", "gz"])
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -157,18 +250,25 @@ def reader():
             run_session(conn, raw)
         except OSError as e:                     # timeout, reset, EOF -> wait for the next connection
             print("cube link lost:", e)
-# ---------- FastAPI app ----------
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# Starts the cube thread and serves the health check and the WebSocket used
+# by the Next.js frontend.
+# ---------------------------------------------------------------------------
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global loop
     loop = asyncio.get_running_loop()
-    threading.Thread(target=reader, daemon=True).start()
+    threading.Thread(target=reader, daemon=True).start()   # cube thread stops with the server
     yield
 
 app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 def health():
+    """Small status page: model classes, open pages, and whether the cube is connected."""
     return {"ok": True, "classes": NAMES, "clients": len(clients), "cube": link["up"]}
 
 @app.websocket("/ws")
@@ -177,6 +277,7 @@ async def ws_endpoint(ws: WebSocket):
     clients.add(ws)
     try:
         while True:
+            # Commands from the page: {"cmd": "new"} or {"cmd": "finished"}.
             cmd = json.loads(await ws.receive_text()).get("cmd")
             if cmd == "new":
                 await broadcast(game.new_round(random.randint(3, 5)))
