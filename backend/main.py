@@ -2,21 +2,21 @@
 Backend for the Smart Cube game.
 
 The cube sends motion data over WiFi. This program turns that data into
-gestures, checks them against the game's target sequence, and tells the
-web page what happened.
+gestures, checks them against the game's target sequence, tells the web page
+what happened, and logs every captured gesture for later analysis/retraining.
 
 Run it from the backend/ folder (model files are found relative to it):
     uv run uvicorn main:app --port 8000
 """
-import asyncio, csv, json, random, threading, time
+import asyncio, csv, json, random, socket, threading, time
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import tensorflow as tf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import asyncio, csv, json, random, socket, threading, time
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -43,10 +43,13 @@ CONF = {"left": 0.80, "right": 0.80, "up": 0.80, "down": 0.80, "shake": 0.70}
 
 # Map model class names to the actions the game uses.
 LABEL = {"left": "LEFT", "right": "RIGHT", "up": "UP", "down": "DOWN", "shake": "SHAKE"}
-GAME_ACTIONS = list(LABEL.values())      # rounds now draw from all five actions
+GAME_ACTIONS = list(LABEL.values())      # rounds draw from all five actions
 
 # Ask the cube to recalibrate every time it connects.
 CALIBRATE_ON_CONNECT = True
+
+# Where the live-game captures are saved (one CSV per backend run).
+LIVE_DIR = Path("data/live_game_data")
 
 # ---------------------------------------------------------------------------
 # CNN model
@@ -59,13 +62,61 @@ model = tf.keras.models.load_model(M / "imu_gesture_cnn.keras")
 # same way before the model can understand them.
 mean, std = np.load(M / "feature_mean.npy"), np.load(M / "feature_std.npy")
 # Training labels look like "tilt_left"; the game uses "left".
-NAMES = [str(c).replace("tilt_", "").lower() for c in np.load(M / "label_classes.npy", allow_pickle=True)]
+RAW = [str(c) for c in np.load(M / "label_classes.npy", allow_pickle=True)]   # e.g. tilt_left
+NAMES = [c.replace("tilt_", "").lower() for c in RAW]
+IDX = {n: i for i, n in enumerate(NAMES)}        # class name -> position in the probabilities
+
 print("classes:", NAMES, "| mean/std shape:", mean.shape)
 
 def predict(win: np.ndarray) -> np.ndarray:      # (51, 6) in g / dps -> (n_classes,)
     """Ask the CNN which gesture a 51-sample window is."""
     x = ((win - mean) / (std + 1e-8))[None].astype(np.float32)
     return model(x, training=False).numpy()[0]
+
+# ---------------------------------------------------------------------------
+# Live-game data log (for analytics and retraining)
+# Every captured window is saved as 51 rows. The first 10 columns match the
+# format written by logger.py. The extra columns describe what the model said
+# and what the game was asking for at that moment:
+#   gesture        the model's top class (e.g. tilt_left)  -- a PREDICTION, not ground truth
+#   decision       "event" (accepted by the game) or "reject"
+#   pred_conf      confidence of the top class
+#   target         the action the game was waiting for ("" if no round is active)
+#   target_conf    the model's probability for the TARGET class, even if it lost
+#   matches_target 1 if the top class equals the target, 0 if not, "" without a target
+#   round_id/step  which round, and which step of the sequence (1-based)
+#   p_<class>      the model's probability for every class
+# ---------------------------------------------------------------------------
+
+SESSION = datetime.now().strftime("live_%Y%m%d_%H%M%S")
+LIVE_HEADER = ["session_id", "gesture", "trial_id", "timestamp_ms",
+               "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps",
+               "decision", "pred_conf", "target", "target_conf", "matches_target",
+               "round_id", "step", *[f"p_{c}" for c in RAW]]
+
+class LiveLog:
+    def __init__(self):
+        LIVE_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(LIVE_DIR / f"{SESSION}.csv", "w", newline="")
+        self.w = csv.writer(self.f)
+        self.w.writerow(LIVE_HEADER)
+        self.n = 0                               # number of captures saved so far
+
+    def save(self, win, gesture, probs, conf, decision, target, round_id, step):
+        """win: list of (timestamp_ms, 6-vector), 51 entries."""
+        self.n += 1
+        if target and target.lower() in IDX:
+            target_conf = f"{probs[IDX[target.lower()]]:.4f}"
+            matches = int(gesture.replace("tilt_", "").lower() == target.lower())
+        else:
+            target_conf, matches = "", ""
+        extra = [decision, f"{conf:.4f}", target, target_conf, matches, round_id, step,
+                 *[f"{p:.4f}" for p in probs]]
+        for t, v in win:
+            self.w.writerow([SESSION, gesture, self.n, t, *[f"{x:.4f}" for x in v], *extra])
+        self.f.flush()
+
+live: LiveLog | None = None                      # created by the cube thread
 
 # ---------------------------------------------------------------------------
 # Game logic
@@ -76,13 +127,18 @@ def predict(win: np.ndarray) -> np.ndarray:      # (51, 6) in g / dps -> (n_clas
 
 class Game:
     def __init__(self):
-        self.target, self.progress = [], 0
+        self.target, self.progress, self.round_id = [], 0, 0
 
     def new_round(self, n: int):
         """Create a new random sequence of n actions."""
         self.target = [random.choice(GAME_ACTIONS) for _ in range(n)]
         self.progress = 0
+        self.round_id += 1
         return {"type": "round", "target": self.target}
+
+    def current_target(self) -> str:
+        """The action the game is waiting for right now, or "" if no round is active."""
+        return self.target[self.progress] if self.progress < len(self.target) else ""
 
     def on_event(self, label: str):
         """Check one recognized gesture against the next action in the sequence."""
@@ -170,8 +226,9 @@ def run_session(s: socket.socket, raw):
     link["up"] = True
 
     # Gesture detection state:
-    # pre   = last few idle samples, kept so a window starts just before the movement
-    # cap   = samples of the gesture being collected
+    # pre   = last few idle samples as (timestamp, values), kept so a window
+    #         starts just before the movement
+    # cap   = samples of the gesture being collected, same (timestamp, values) form
     # state = what the detector is doing: idle, capture or settle
     # ema   = smoothed turning speed (deg/s), used to tell movement from stillness
     # quiet = when the cube became quiet during settle
@@ -191,8 +248,7 @@ def run_session(s: socket.socket, raw):
                 continue
             v = np.array(v, np.float32)
 
-            # Save the sample to the raw log and update the smoothed spin speed.
-            raw.writerow([t, *v])
+            # Update the smoothed spin speed.
             ema = 0.5 * ema + 0.5 * float(np.linalg.norm(v[3:]))
             now = time.time()
             k += 1
@@ -204,17 +260,29 @@ def run_session(s: socket.socket, raw):
             # capture -> collect 51 samples, then ask the CNN what the gesture is
             # settle  -> wait until the cube is still again, then go back to idle
             if state == "idle":
-                pre.append(v)
+                pre.append((t, v))
                 if ema > GATE_ON:                    # movement started
                     cap, state = list(pre), "capture"
             elif state == "capture":
-                cap.append(v)
+                cap.append((t, v))
                 if len(cap) >= W:
                     # One full window is ready: classify it.
-                    probs = predict(np.array(cap[:W]))
+                    win = cap[:W]
+                    probs = predict(np.array([x[1] for x in win]))
                     i = int(probs.argmax()); name = NAMES[i]; conf = float(probs[i])
+                    accepted = name in LABEL and conf >= CONF[name]
+
+                    # Log the window with the model's output and what the game expected.
+                    # This is read BEFORE the event is applied, so it is the action
+                    # the child was actually asked to do.
+                    target = game.current_target()
+                    live.save(win, RAW[i], probs, conf,
+                              "event" if accepted else "reject",
+                              target, game.round_id if target else "",
+                              game.progress + 1 if target else "")
+
                     emit({"type": "probs", "p": dict(zip(NAMES, map(float, probs)))})
-                    if name in LABEL and conf >= CONF[name]:
+                    if accepted:
                         # Confident game gesture: send to the game.
                         asyncio.run_coroutine_threadsafe(handle_event(LABEL[name], conf), loop)
                     else:
@@ -234,9 +302,8 @@ def run_session(s: socket.socket, raw):
 
 def reader():
     """Background thread: wait for the cube and handle its connection."""
-    # Keep a raw log of all samples so sessions can be checked later.
-    raw = csv.writer(open(f"raw_{int(time.time())}.csv", "w", newline=""))
-    raw.writerow(["t", "ax", "ay", "az", "gx", "gy", "gz"])
+    global live
+    live = LiveLog()                             # one live-game file per backend run
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", TCP_PORT))
@@ -246,7 +313,7 @@ def reader():
         conn, addr = srv.accept()
         print("cube connected from", addr)
         try:
-            run_session(conn, raw)
+            run_session(conn)
         except OSError as e:                     # timeout, reset, EOF -> wait for the next connection
             print("cube link lost:", e)
 
@@ -267,8 +334,9 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 def health():
-    """Small status page: model classes, open pages, and whether the cube is connected."""
-    return {"ok": True, "classes": NAMES, "clients": len(clients), "cube": link["up"]}
+    """Small status page: model classes, open pages, cube link, and saved captures."""
+    return {"ok": True, "classes": NAMES, "clients": len(clients), "cube": link["up"],
+            "logged_captures": live.n if live else 0}
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
