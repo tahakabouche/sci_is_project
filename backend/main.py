@@ -38,13 +38,12 @@ W, PRE = 51, 8
 # can be detected. This stops one movement from counting twice.
 GATE_ON, GATE_OFF, SETTLE = 80.0, 25.0, 0.4      # dps, dps, seconds
 
-# Minimum confidence the CNN needs before we accept each game gesture.
-CONF = {"left": 0.80, "right": 0.80, "shake": 0.70}
+# Minimum confidence the CNN needs to output before we accept each game gesture.
+CONF = {"left": 0.80, "right": 0.80, "up": 0.80, "down": 0.80, "shake": 0.70}
 
 # Map model class names to the actions the game uses.
-# Other classes (up, down, still) are not part of the game and are rejected.
-LABEL = {"left": "LEFT", "right": "RIGHT", "shake": "SHAKE"}
-GAME_ACTIONS = ["LEFT", "RIGHT", "SHAKE"]
+LABEL = {"left": "LEFT", "right": "RIGHT", "up": "UP", "down": "DOWN", "shake": "SHAKE"}
+GAME_ACTIONS = list(LABEL.values())      # rounds now draw from all five actions
 
 # Ask the cube to recalibrate every time it connects.
 CALIBRATE_ON_CONNECT = True
